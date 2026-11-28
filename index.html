@@ -98,6 +98,12 @@
       <p class="text-xs text-gray-400 mt-1 font-mono">
         砲台突撃 & 戦力減少・復活高精度シミュレーター
       </p>
+      <div class="mt-3 inline-flex items-start gap-2 px-3 py-2 bg-amber-950/20 border border-amber-800/40 rounded-lg text-left">
+        <svg class="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+        </svg>
+        <p class="text-[11px] text-amber-200/90 leading-relaxed">タレント均衡時に病院を満タンにしてある前提の計算です</p>
+      </div>
     </header>
 
     <main class="w-full max-w-lg">
@@ -151,6 +157,11 @@
 
           <div id="guide-panel" class="hidden mt-3 space-y-3">
 
+            <div data-guide-modes="WK Buff Power" class="bg-amber-950/20 border border-amber-800/40 rounded-xl p-3.5 space-y-1.5">
+              <div class="text-xs font-bold text-amber-300 font-mono">はじめに（前提）</div>
+              <p class="text-[11px] text-gray-300 leading-relaxed">タレント均衡時に病院を満タンにしてある前提の計算です。</p>
+            </div>
+
             <div data-guide-modes="WK Buff Power" class="bg-[#0b0f19] border border-[#212c42]/80 rounded-xl p-3.5 space-y-1.5">
               <div class="text-xs font-bold text-white font-mono">兵士ティア</div>
               <p class="text-[11px] text-gray-300 leading-relaxed">砲台にぶつける兵士の<strong class="text-white">ティア</strong>を選びます。</p>
@@ -191,6 +202,22 @@
             </div>
 
           </div>
+        </div>
+
+        <!-- Screenshot Scan (WK / Buff mode) -->
+        <div id="scan-box" class="mb-5 bg-[#0b0f19] border border-[#212c42] rounded-xl p-3.5 space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <div class="text-xs font-bold text-sky-300 font-mono">スクショから自動入力</div>
+            <label for="scan-file" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-bold rounded-lg cursor-pointer transition-colors">
+              画像を選ぶ
+            </label>
+            <input id="scan-file" type="file" accept="image/*" class="hidden" />
+          </div>
+          <p class="text-[10px] text-gray-400 leading-relaxed">
+            「荒野の争い」→「個人報酬」を開いた画面を、<strong class="text-white">下の「敵殲滅」「死亡数」の行まで写して</strong>スクショします。
+          </p>
+          <p id="scan-status" class="hidden text-[11px] leading-relaxed"></p>
+          <div id="scan-crops" class="hidden grid grid-cols-2 gap-2"></div>
         </div>
 
         <div class="space-y-4">
@@ -616,10 +643,248 @@
       });
     }
 
+    // ===== スクショ読み取り =====
+    const scanBox = document.getElementById('scan-box');
+    const scanFile = document.getElementById('scan-file');
+    const scanStatus = document.getElementById('scan-status');
+    const scanCrops = document.getElementById('scan-crops');
+    const TESS_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+    let tessWorker = null;
+
+    function setScanStatus(msg, kind) {
+      const color = kind === 'ok' ? 'text-emerald-400' : kind === 'warn' ? 'text-amber-400' : kind === 'err' ? 'text-rose-400' : 'text-gray-300';
+      scanStatus.className = 'text-[11px] leading-relaxed ' + color;
+      scanStatus.innerHTML = msg;
+    }
+
+    function loadScript(src) {
+      return new Promise((resolve, reject) => {
+        const el = document.createElement('script');
+        el.src = src;
+        el.onload = resolve;
+        el.onerror = () => reject(new Error('読み取りエンジンを読み込めませんでした（通信を確認してください）'));
+        document.head.appendChild(el);
+      });
+    }
+
+    // 画像(canvas)から数字だけを読む
+    async function realOcr(canvas, psm) {
+      if (!window.Tesseract) await loadScript(TESS_URL);
+      if (!tessWorker) {
+        tessWorker = await Tesseract.createWorker('eng');
+        await tessWorker.setParameters({ tessedit_char_whitelist: '0123456789,' });
+      }
+      await tessWorker.setParameters({ tessedit_pageseg_mode: String(psm || '8') });
+      const { data } = await tessWorker.recognize(canvas);
+      return (data.text || '').trim();
+    }
+    let ocrImpl = realOcr;
+
+    function fileToCanvas(file) {
+      return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          const c = document.createElement('canvas');
+          c.width = img.naturalWidth;
+          c.height = img.naturalHeight;
+          c.getContext('2d').drawImage(img, 0, 0);
+          URL.revokeObjectURL(url);
+          resolve(c);
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('画像を開けませんでした')); };
+        img.src = url;
+      });
+    }
+
+    // mask(x,y)がtrueの画素だけを黒、他を白にした切り出し画像を作る
+    function maskToCanvas(w, h, maskArr, x0, y0, x1, y1, pad, factor) {
+      const cw = (x1 - x0 + 1) + pad * 2;
+      const ch = (y1 - y0 + 1) + pad * 2;
+      const small = document.createElement('canvas');
+      small.width = cw; small.height = ch;
+      const sctx = small.getContext('2d');
+      const id = sctx.createImageData(cw, ch);
+      for (let i = 0; i < id.data.length; i += 4) { id.data[i] = id.data[i+1] = id.data[i+2] = 255; id.data[i+3] = 255; }
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          if (maskArr[y * w + x]) {
+            const o = ((y - y0 + pad) * cw + (x - x0 + pad)) * 4;
+            id.data[o] = id.data[o+1] = id.data[o+2] = 0;
+          }
+        }
+      }
+      sctx.putImageData(id, 0, 0);
+      const big = document.createElement('canvas');
+      big.width = cw * factor; big.height = ch * factor;
+      const bctx = big.getContext('2d');
+      bctx.imageSmoothingEnabled = true;
+      bctx.drawImage(small, 0, 0, big.width, big.height);
+      return big;
+    }
+
+    // 下の報酬リストの「赤い数字」の行を探す（上から順に）
+    function findRedBands(canvas) {
+      const W = canvas.width, H = canvas.height, sc = W / 1206;
+      const data = canvas.getContext('2d').getImageData(0, 0, W, H).data;
+      const mask = new Uint8Array(W * H);
+      const startY = Math.floor(H * 0.80);
+      const rowCount = new Int32Array(H);
+      for (let y = startY; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const o = (y * W + x) * 4;
+          const r = data[o], g = data[o+1], b = data[o+2];
+          if (r > 190 && g < 80 && b < 80) { mask[y * W + x] = 1; rowCount[y]++; }
+        }
+      }
+      const bands = [];
+      let cur = null;
+      for (let y = startY; y < H; y++) {
+        if (rowCount[y] > 3) {
+          if (cur && y - cur.y1 <= 25 * sc) cur.y1 = y; else { cur = { y0: y, y1: y }; bands.push(cur); }
+        }
+      }
+      const out = [];
+      for (const b of bands) {
+        let x0 = W, x1 = -1;
+        for (let y = b.y0; y <= b.y1; y++) for (let x = 0; x < W; x++) if (mask[y * W + x]) { if (x < x0) x0 = x; if (x > x1) x1 = x; }
+        if ((b.y1 - b.y0 + 1) >= 8 * sc && (x1 - x0 + 1) >= 40 * sc) out.push({ ...b, x0, x1 });
+      }
+      return { W, H, sc, mask, bands: out };
+    }
+
+    // 「現在のポイント：○○○」の数字（白い文字）を探す
+    function findWkNumber(canvas) {
+      const W = canvas.width, H = canvas.height;
+      const data = canvas.getContext('2d').getImageData(0, 0, W, H).data;
+      const ya = Math.floor(H * 0.345), yb = Math.floor(H * 0.40);
+      const xa = Math.floor(W * 0.5);
+      const mask = new Uint8Array(W * H);
+      const colHas = new Uint8Array(W);
+      for (let y = ya; y < yb; y++) {
+        for (let x = xa; x < W; x++) {
+          const o = (y * W + x) * 4;
+          const lum = 0.299 * data[o] + 0.587 * data[o+1] + 0.114 * data[o+2];
+          if (lum > 170) { mask[y * W + x] = 1; colHas[x] = 1; }
+        }
+      }
+      // 右端から、大きな隙間（ラベルと数字の間）が出るまでが数字
+      let xr = -1;
+      for (let x = W - 1; x >= xa; x--) if (colHas[x]) { xr = x; break; }
+      if (xr < 0) return null;
+      let xl = xr, gap = 0;
+      const maxGap = Math.floor(W * 0.02);
+      for (let x = xr; x >= xa; x--) {
+        if (colHas[x]) { xl = x; gap = 0; } else { gap++; if (gap >= maxGap) break; }
+      }
+      let y0 = H, y1 = -1;
+      for (let y = ya; y < yb; y++) for (let x = xl; x <= xr; x++) if (mask[y * W + x]) { if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      if (y1 < 0) return null;
+      return { W, H, mask, x0: xl, x1: xr, y0, y1 };
+    }
+
+    const toInt = (t) => {
+      const d = (t || '').replace(/[^0-9]/g, '');
+      return d ? parseInt(d, 10) : null;
+    };
+
+    function setField(el, val) {
+      el.value = String(val);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.classList.add('ring-2', 'ring-emerald-500');
+      setTimeout(() => el.classList.remove('ring-2', 'ring-emerald-500'), 3000);
+    }
+
+    function showCrop(canvas, caption) {
+      const wrap = document.createElement('div');
+      wrap.className = 'bg-[#121826] border border-[#212c42] rounded-lg p-2 space-y-1';
+      const img = document.createElement('img');
+      img.src = canvas.toDataURL('image/png');
+      img.className = 'block max-h-10 w-auto mx-auto rounded bg-white';
+      const cap = document.createElement('div');
+      cap.className = 'text-[9px] text-gray-400 font-mono text-center';
+      cap.textContent = caption;
+      wrap.appendChild(img); wrap.appendChild(cap);
+      scanCrops.appendChild(wrap);
+    }
+
+    async function scanImageFile(file) {
+      scanCrops.innerHTML = '';
+      scanCrops.classList.add('hidden');
+      setScanStatus('読み取り中…（初回は少し時間がかかります）');
+      try {
+        const canvas = await fileToCanvas(file);
+        const lines = [];
+        let anyOk = false;
+
+        // 1) 現在WKpt
+        let wk = null;
+        const wkBox = findWkNumber(canvas);
+        if (wkBox) {
+          const c = maskToCanvas(wkBox.W, wkBox.H, wkBox.mask, wkBox.x0, wkBox.y0, wkBox.x1, wkBox.y1, 8, 3);
+          wk = toInt(await ocrImpl(c, '8'));
+          if (wk !== null) showCrop(c, '現在のポイント');
+        }
+
+        // 2) 現在死亡Pt（赤い数字の2行目＝死亡数ポイント）
+        let death = null, warn = '';
+        const red = findRedBands(canvas);
+        if (red.bands.length >= 2) {
+          const b = red.bands[red.bands.length - 1];
+          const f = Math.max(2, Math.ceil(70 / (b.y1 - b.y0 + 17)));
+          const c = maskToCanvas(red.W, red.H, red.mask, b.x0, b.y0, b.x1, b.y1, 8, f);
+          death = toInt(await ocrImpl(c, '8'));
+          if (death !== null) showCrop(c, '死亡数ポイント');
+        } else if (red.bands.length === 1) {
+          warn = '赤い数字が1行しか見つかりませんでした。「敵殲滅」と「死亡数」の2行が写るようにスクショしてください。';
+        }
+
+        if (wk !== null) { setField(currentWKInput, wk); anyOk = true; lines.push(`現在WKpt <strong class="text-white">${wk.toLocaleString()}</strong>`); }
+        if (death !== null) {
+          setField(currentDeathInput, death);
+          setField(currentDeathBuffModeInput, death);
+          anyOk = true;
+          lines.push(`現在死亡Pt <strong class="text-white">${death.toLocaleString()}</strong>`);
+        }
+
+        if (anyOk) {
+          scanCrops.classList.remove('hidden');
+          let msg = '読み取りました： ' + lines.join(' ／ ') + '<br><span class="text-gray-400">スクショの数字と合っているか、確認してください。違うときは入力欄を直せます。</span>';
+          if (wk === null) msg += '<br><span class="text-amber-400">現在WKptは読み取れませんでした（手入力してください）。</span>';
+          if (death === null) msg += '<br><span class="text-amber-400">' + (warn || '現在死亡Ptは読み取れませんでした（手入力してください）。') + '</span>';
+          setScanStatus(msg, 'ok');
+        } else {
+          setScanStatus(warn || '数字を読み取れませんでした。「個人報酬」の画面全体（下の赤い数字の行まで）のスクショか、確認してください。', 'warn');
+        }
+      } catch (e) {
+        setScanStatus(e.message || '読み取りに失敗しました', 'err');
+      }
+    }
+
+    scanFile.addEventListener('change', () => {
+      const f = scanFile.files && scanFile.files[0];
+      if (f) scanImageFile(f);
+      scanFile.value = '';
+    });
+
+    // PCなど: Ctrl+V で貼り付け
+    document.addEventListener('paste', (e) => {
+      if (mode === 'Power') return;
+      const items = (e.clipboardData && e.clipboardData.items) || [];
+      for (const it of items) {
+        if (it.type && it.type.startsWith('image/')) {
+          const f = it.getAsFile();
+          if (f) { e.preventDefault(); scanImageFile(f); }
+          break;
+        }
+      }
+    });
+
     // Handle Tab State Switches
     function setMode(newMode) {
       mode = newMode;
       updateGuideSteps();
+      scanBox.classList.toggle('hidden', mode === 'Power');
       
       // Update Tab UI styles
       const activeClass = 'bg-blue-600 text-white shadow-lg shadow-blue-500/20';
